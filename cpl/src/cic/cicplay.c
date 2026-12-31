@@ -1646,6 +1646,21 @@ static int gps_time_take(const struct gps_utc *u)
     return r != GPS_TIME_BAD;
 }
 
+/* The car's last position in a session (CIC units, under g_lock), kept for the process's life as g_gps_clock is. */
+static int g_sun_have, g_sun_lat, g_sun_lon;
+
+/* Plugin: 1 the sun is down where the car is, 0 it is up, -1 not known (no position or no GPS time since the CIC
+ * started). */
+int cicplay_sun_dark(void)
+{
+    int r = -1;
+    pthread_mutex_lock(&g_lock);
+    if (g_sun_have)
+        r = gps_clock_sun_down(&g_gps_clock, mono_ms(), cic_to_deg(g_sun_lat), cic_to_deg(g_sun_lon));
+    pthread_mutex_unlock(&g_lock);
+    return r;
+}
+
 /* CIC units: signed 32-bit, 2^32 = 360 degrees. Sends GPGGA + GPRMC, which
  * is what iap2_send_location takes. Optional fields (altitude, speed, course,
  * HDOP) are formatted when their CPL_LOC_HAS_* flag is set and in range;
@@ -1662,7 +1677,6 @@ static void send_location(const struct cpl_location *loc)
         g_loc_untimed = 1;
         return;
     }
-
     double la = cic_to_deg(loc->lat);
     double lo = cic_to_deg(loc->lon);
     char ns = la < 0 ? 'S' : 'N', ew = lo < 0 ? 'W' : 'E';
@@ -1776,6 +1790,13 @@ static void input_send(const struct input_event *e)
 {
     pthread_mutex_lock(&g_lock);
     if (e->kind == CICPLAY_IN_LOCATION) {
+        /* for cicplay_sun_dark: every position and its time count, also while the phone wants none */
+        struct gps_utc u = {e->loc.year, e->loc.month, e->loc.day, e->loc.hour, e->loc.minute, e->loc.second};
+        if (e->loc.flags & CPL_LOC_HAS_UTC)
+            gps_time_take(&u);
+        g_sun_lat = e->loc.lat;
+        g_sun_lon = e->loc.lon;
+        g_sun_have = 1;
         if (g_iap2 && g_location_wanted)
             send_location(&e->loc);
     } else if (g_airplay) {
