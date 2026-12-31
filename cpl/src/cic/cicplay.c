@@ -1646,8 +1646,10 @@ static int gps_time_take(const struct gps_utc *u)
     return r != GPS_TIME_BAD;
 }
 
-/* The car's last position in a session (CIC units, under g_lock), kept for the process's life as g_gps_clock is. */
+/* The car's last position in a session, or the GPS receiver's where gps_tick had the time first (CIC units, under
+ * g_lock), kept for the process's life as g_gps_clock is. */
 static int g_sun_have, g_sun_lat, g_sun_lon;
+static int g_sun_asked; /* the plugin goes by the sun: gps_tick gets the GPS time without the phone asking for positions */
 
 /* Plugin: 1 the sun is down where the car is, 0 it is up, -1 not known (no position or no GPS time since the CIC
  * started). */
@@ -1655,6 +1657,7 @@ int cicplay_sun_dark(void)
 {
     int r = -1;
     pthread_mutex_lock(&g_lock);
+    g_sun_asked = 1;
     if (g_sun_have)
         r = gps_clock_sun_down(&g_gps_clock, mono_ms(), cic_to_deg(g_sun_lat), cic_to_deg(g_sun_lon));
     pthread_mutex_unlock(&g_lock);
@@ -1983,7 +1986,8 @@ static void nav_learn(struct gps_tick *t, const struct cpl_location *in, long lo
              metres);
 }
 
-/* Worker, every turn. While the phone wants positions, reads ndr's GPS record (ndr_gps.h) for what HmiMain does not
+/* Worker, every turn. While the phone wants positions, or the plugin asks for the sun and there is no GPS time yet,
+ * reads ndr's GPS record (ndr_gps.h) for what HmiMain does not
  * give: the time, on CICs whose positions come without one, until the clock has it; what the Asian navigation's position
  * is aligned to (CPL_LOC_ALIGN); and the position itself where HmiMain gives none in the session or the navigation's
  * cannot be used. Also repeats a position that HmiMain only sends when it changes (CPL_LOC_REPEAT), while the car
@@ -1994,6 +1998,7 @@ static void gps_tick(struct gps_tick *t, long long now)
     int wanted = g_location_wanted && g_iap2;
     long long since = g_loc_wanted_ms;
     int need_time = g_loc_untimed && !g_gps_clock.have;
+    int sun_time = g_sun_asked && !g_gps_clock.have;
     pthread_mutex_unlock(&g_lock);
     pthread_mutex_lock(&g_inq_lock);
     long long in_ms = g_loc_in_ms;
@@ -2007,7 +2012,7 @@ static void gps_tick(struct gps_tick *t, long long now)
     }
     int align = in_ms && (loc.flags & CPL_LOC_ALIGN);
     int need_position = !in_ms && now - since >= NDR_POSITION_MS;
-    if (!wanted || !(need_time || need_position || align)) {
+    if (!(wanted && (need_time || need_position || align)) && !sun_time) {
         ndr_gps_close();
         t->seen = 0;
         return;
@@ -2028,12 +2033,19 @@ static void gps_tick(struct gps_tick *t, long long now)
         return;
     pthread_mutex_lock(&g_lock);
     int timed = gps_time_take(&g.utc);
+    if (timed && !g_sun_have) {   /* no position from HmiMain yet: the receiver's does for the sun */
+        g_sun_lat = udeg_to_cic(g.lat_udeg);
+        g_sun_lon = udeg_to_cic(g.lon_udeg);
+        g_sun_have = 1;
+    }
     pthread_mutex_unlock(&g_lock);
     if (!t->time_logged) {
         t->time_logged = 1;
         LOGI(TAG, "[cicplay.gps.ndr_time] GPS time from ndr: fix=%d date=%04d-%02d-%02d %s", g.fix, g.utc.year,
              g.utc.month, g.utc.day, timed ? "taken" : "not usable");
     }
+    if (!wanted)
+        return; /* read for the time alone (sun_time) */
     if (align) {
         nav_learn(t, &loc, in_ms, &g, now);
         if (now - in_ms >= NAV_SILENT_MS && g.speed_cm_s >= LOC_SLOW_CM_S)
